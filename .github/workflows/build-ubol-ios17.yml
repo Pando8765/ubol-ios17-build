@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Tag o branch di gorhill/uBlock da compilare (vuoto = master)"
+        description: "Tag o branch di gorhill/uBlock (vuoto = master)"
         required: false
         default: ""
 
@@ -12,62 +12,54 @@ jobs:
   build:
     runs-on: macos-15
     steps:
-      - name: Clona uBlock Origin
+      - name: Clona uBlock Origin (con submodule)
         run: |
           git clone https://github.com/gorhill/uBlock.git src
           cd src
           if [ -n "${{ github.event.inputs.ref }}" ]; then git checkout "${{ github.event.inputs.ref }}"; fi
+          git submodule update --init --recursive
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Genera il progetto Safari (se non presente)
+      - name: Compila l'estensione Safari (make mv3-safari)
         working-directory: src
         run: |
-          echo "== Progetti Xcode già presenti =="
-          find . -name "*.xcodeproj" -not -path "*/node_modules/*" || true
-          echo "== Target make disponibili =="
-          ls platform/mv3 || true
-          grep -n "safari" platform/mv3/Makefile || true
-          if grep -q "^safari" platform/mv3/Makefile 2>/dev/null; then
-            make -C platform/mv3 safari || true
-          fi
+          make mv3-safari
+          ls dist/build/uBOLite.safari
+          grep -n strict_min_version dist/build/uBOLite.safari/manifest.json || true
 
-      - name: Trova il progetto Xcode
-        id: proj
+      - name: Abbassa la versione minima di Safari nel manifest
         working-directory: src
         run: |
-          P=$(find . -name "*.xcodeproj" -not -path "*/node_modules/*" -not -path "*/Pods/*" | head -n 1)
-          if [ -z "$P" ]; then echo "Nessun .xcodeproj trovato, guarda il log del passo precedente"; exit 1; fi
-          echo "path=$P" >> "$GITHUB_OUTPUT"
-          echo "Trovato: $P"
+          sed -i '' -E 's/"strict_min_version": *"[0-9.]+"/"strict_min_version": "17.0"/' dist/build/uBOLite.safari/manifest.json
+          grep -n strict_min_version dist/build/uBOLite.safari/manifest.json || true
+
+      - name: Genera il progetto Xcode per iOS
+        working-directory: src
+        run: |
+          xcrun safari-web-extension-converter dist/build/uBOLite.safari \
+            --ios-only --project-location xc --app-name uBOLite \
+            --bundle-identifier com.pando8765.ubol \
+            --no-open --no-prompt --copy-resources
+          find xc -name "*.xcodeproj"
 
       - name: Abbassa il deployment target a iOS 17.0
         working-directory: src
         run: |
-          P="${{ steps.proj.outputs.path }}/project.pbxproj"
-          sed -i '' -E 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = 17.0;/g' "$P"
-          grep -n "IPHONEOS_DEPLOYMENT_TARGET" "$P" | sort -u
+          P=$(find xc -name "*.xcodeproj" | head -n 1)
+          echo "PROJ=$P" >> "$GITHUB_ENV"
+          sed -i '' -E 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = 17.0;/g' "$P/project.pbxproj"
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" "$P/project.pbxproj" | sort -u
+          xcodebuild -list -project "$P"
 
-      - name: Elenca schemi
-        working-directory: src
-        run: xcodebuild -list -project "${{ steps.proj.outputs.path }}"
-
-      - name: Compila (senza firma) per iOS
+      - name: Compila senza firma
         working-directory: src
         run: |
-          SCHEME=$(xcodebuild -list -project "${{ steps.proj.outputs.path }}" -json | python3 -c "
-          import json,sys
-          s=json.load(sys.stdin)['project']['schemes']
-          ios=[x for x in s if 'iOS' in x or 'iphone' in x.lower()]
-          print((ios or s)[0])")
-          echo "Schema: $SCHEME"
           xcodebuild build \
-            -project "${{ steps.proj.outputs.path }}" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
+            -project "$PROJ" -scheme uBOLite \
+            -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
