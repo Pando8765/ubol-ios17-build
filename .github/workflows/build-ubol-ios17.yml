@@ -1,0 +1,87 @@
+name: Build uBOL Lite per iOS 17
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag o branch di gorhill/uBlock da compilare (vuoto = master)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Clona uBlock Origin
+        run: |
+          git clone https://github.com/gorhill/uBlock.git src
+          cd src
+          if [ -n "${{ github.event.inputs.ref }}" ]; then git checkout "${{ github.event.inputs.ref }}"; fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Genera il progetto Safari (se non presente)
+        working-directory: src
+        run: |
+          echo "== Progetti Xcode già presenti =="
+          find . -name "*.xcodeproj" -not -path "*/node_modules/*" || true
+          echo "== Target make disponibili =="
+          ls platform/mv3 || true
+          grep -n "safari" platform/mv3/Makefile || true
+          if grep -q "^safari" platform/mv3/Makefile 2>/dev/null; then
+            make -C platform/mv3 safari || true
+          fi
+
+      - name: Trova il progetto Xcode
+        id: proj
+        working-directory: src
+        run: |
+          P=$(find . -name "*.xcodeproj" -not -path "*/node_modules/*" -not -path "*/Pods/*" | head -n 1)
+          if [ -z "$P" ]; then echo "Nessun .xcodeproj trovato, guarda il log del passo precedente"; exit 1; fi
+          echo "path=$P" >> "$GITHUB_OUTPUT"
+          echo "Trovato: $P"
+
+      - name: Abbassa il deployment target a iOS 17.0
+        working-directory: src
+        run: |
+          P="${{ steps.proj.outputs.path }}/project.pbxproj"
+          sed -i '' -E 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = 17.0;/g' "$P"
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" "$P" | sort -u
+
+      - name: Elenca schemi
+        working-directory: src
+        run: xcodebuild -list -project "${{ steps.proj.outputs.path }}"
+
+      - name: Compila (senza firma) per iOS
+        working-directory: src
+        run: |
+          SCHEME=$(xcodebuild -list -project "${{ steps.proj.outputs.path }}" -json | python3 -c "
+          import json,sys
+          s=json.load(sys.stdin)['project']['schemes']
+          ios=[x for x in s if 'iOS' in x or 'iphone' in x.lower()]
+          print((ios or s)[0])")
+          echo "Schema: $SCHEME"
+          xcodebuild build \
+            -project "${{ steps.proj.outputs.path }}" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0
+
+      - name: Crea l'IPA non firmato
+        run: |
+          APP=$(find src/build/Build/Products -maxdepth 2 -name "*.app" | head -n 1)
+          echo "App: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr uBOL-ios17-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uBOL-ios17-unsigned-ipa
+          path: uBOL-ios17-unsigned.ipa
